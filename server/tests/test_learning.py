@@ -1,12 +1,36 @@
 from datetime import datetime, timezone
 from pathlib import Path
 import sys
+import types
 
 SERVER_DIR = Path(__file__).resolve().parents[1]
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
-from learning import apply_recency_rerank, select_superseded_ids, select_unlearn_ids
+# Stub server runtime dependencies so pure router helpers run without FastAPI/SQLAlchemy installed locally.
+for mod_name, attrs in (
+    ("auth", {"verify_auth": lambda: None}),
+    ("errors", {"upstream_error": lambda: RuntimeError("upstream")}),
+    ("server_state", {"get_memory_instance": lambda: None}),
+    ("mem0", {}),
+    ("mem0.exceptions", {"ValidationError": ValueError}),
+    (
+        "fastapi",
+        {
+            "APIRouter": type("APIRouter", (), {"__init__": lambda self, **kw: None, "post": lambda self, *a, **kw: (lambda fn: fn)}),
+            "Depends": lambda fn=None: fn,
+            "HTTPException": Exception,
+        },
+    ),
+    ("fastapi.responses", {"JSONResponse": dict}),
+):
+    if mod_name not in sys.modules:
+        mod = types.ModuleType(mod_name)
+        for k, v in attrs.items():
+            setattr(mod, k, v)
+        sys.modules[mod_name] = mod
+
+from routers.learning import apply_recency_rerank, select_superseded_ids, select_unlearn_ids
 
 
 class FakeLLM:
