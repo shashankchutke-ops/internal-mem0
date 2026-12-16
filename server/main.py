@@ -2,12 +2,14 @@ import asyncio
 import logging
 import os
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import telemetry
 from auth import ADMIN_API_KEY, AUTH_DISABLED, JWT_SECRET, require_admin, verify_auth
 from db import SessionLocal
 from dotenv import load_dotenv
+from learning import apply_recency_rerank, select_superseded_ids, select_unlearn_ids
 from errors import (
     UpstreamError,
     install_request_id_logging,
@@ -120,6 +122,8 @@ DEFAULT_LLM_PROVIDER = os.environ.get("MEM0_DEFAULT_LLM_PROVIDER", "openai")
 DEFAULT_EMBEDDER_PROVIDER = os.environ.get("MEM0_DEFAULT_EMBEDDER_PROVIDER", "openai")
 DEFAULT_LLM_MODEL = os.environ.get("MEM0_DEFAULT_LLM_MODEL", "gpt-5-mini")
 DEFAULT_EMBEDDER_MODEL = os.environ.get("MEM0_DEFAULT_EMBEDDER_MODEL", "text-embedding-3-small")
+DEFAULT_RECENCY_WEIGHT = float(os.environ.get("MEM0_RECENCY_WEIGHT", "0.20"))
+DEFAULT_RECENCY_HALF_LIFE_DAYS = float(os.environ.get("MEM0_RECENCY_HALF_LIFE_DAYS", "30.0"))
 
 
 def _provider_api_key(provider: str) -> Optional[str]:
@@ -227,6 +231,51 @@ class SearchRequest(BaseModel):
     threshold: Optional[float] = Field(None, description="Minimum similarity score for results.")
     explain: Optional[bool] = Field(None, description="Include score details for each search result.")
     show_expired: Optional[bool] = Field(None, description="Include expired memories.")
+    recency_weight: Optional[float] = Field(
+        None,
+        ge=0.0,
+        le=1.0,
+        description="Recency weighting (0..1) to prioritize newer memories over older ones. Set 0 to disable.",
+    )
+    recency_half_life_days: Optional[float] = Field(
+        None,
+        gt=0.0,
+        description="Half-life in days for recency decay.",
+    )
+
+
+class LearnRequest(BaseModel):
+    content: str = Field(..., min_length=1, description="Verified fact or learning to store.")
+    user_id: Optional[str] = None
+    agent_id: Optional[str] = None
+    run_id: Optional[str] = None
+    metadata: Optional[Dict[str, Any]] = None
+    expiration_date: Optional[str] = Field(None, description="Expiration date in YYYY-MM-DD format.")
+    supersede_ids: Optional[List[str]] = Field(
+        None, description="Explicit existing memory IDs to delete and replace with this learning."
+    )
+    reconcile: bool = Field(
+        True,
+        description="Automatically find and delete contradicting, outdated, or duplicate memories.",
+    )
+    reconcile_threshold: float = Field(0.68, ge=0.0, le=1.0)
+    reconcile_top_k: int = Field(8, ge=1, le=25)
+
+
+class UnlearnRequest(BaseModel):
+    query: Optional[str] = Field(None, description="Stale or incorrect claim/topic to forget.")
+    memory_ids: Optional[List[str]] = Field(None, description="Explicit memory IDs to delete.")
+    user_id: Optional[str] = None
+    agent_id: Optional[str] = None
+    run_id: Optional[str] = None
+    reason: Optional[str] = Field(None, description="Why this memory is being unlearned (logged).")
+    threshold: float = Field(0.62, ge=0.0, le=1.0)
+    top_k: int = Field(10, ge=1, le=50)
+    llm_filter: bool = Field(
+        True,
+        description="Use the LLM to confirm candidates actually match the false/stale claim before deleting.",
+    )
+    dry_run: bool = Field(False, description="Preview matched memories without deleting.")
 
 
 class GenerateInstructionsRequest(BaseModel):
@@ -489,17 +538,237 @@ def search_memories(search_req: SearchRequest, _auth=Depends(verify_auth)):
                 ", ".join(f'"{k}": "..."' for k in deprecated_keys),
             )
         params = {}
-        if search_req.top_k is not None:
-            params["top_k"] = search_req.top_k
+        requested_top_k = search_req.top_k
+        recency_weight = (
+            DEFAULT_RECENCY_WEIGHT if search_req.recency_weight is None else search_req.recency_weight
+        )
+        half_life_days = (
+            DEFAULT_RECENCY_HALF_LIFE_DAYS
+            if search_req.recency_half_life_days is None
+            else search_req.recency_half_life_days
+        )
+        if recency_weight > 0.0:
+            base_k = requested_top_k if requested_top_k is not None else 10
+            params["top_k"] = min(max(base_k * 3, 25), 100)
+        elif requested_top_k is not None:
+            params["top_k"] = requested_top_k
         if search_req.threshold is not None:
             params["threshold"] = search_req.threshold
         if search_req.explain is not None:
             params["explain"] = search_req.explain
         if search_req.show_expired is not None:
             params["show_expired"] = search_req.show_expired
-        return get_memory_instance().search(query=search_req.query, filters=filters, **params)
+        raw = get_memory_instance().search(query=search_req.query, filters=filters, **params)
+        if recency_weight > 0.0:
+            if isinstance(raw, dict) and isinstance(raw.get("results"), list):
+                raw = dict(raw)
+                raw["results"] = apply_recency_rerank(
+                    raw["results"],
+                    recency_weight=recency_weight,
+                    half_life_days=half_life_days,
+                    top_k=requested_top_k,
+                )
+            elif isinstance(raw, list):
+                raw = apply_recency_rerank(
+                    raw,
+                    recency_weight=recency_weight,
+                    half_life_days=half_life_days,
+                    top_k=requested_top_k,
+                )
+        return raw
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        raise upstream_error()
+
+
+def _extract_results(raw: Any) -> List[Dict[str, Any]]:
+    if isinstance(raw, dict) and isinstance(raw.get("results"), list):
+        return [r for r in raw["results"] if isinstance(r, dict)]
+    if isinstance(raw, list):
+        return [r for r in raw if isinstance(r, dict)]
+    return []
+
+
+@app.post("/learn", summary="Learn a new fact and supersede stale/contradicting memories")
+def learn_memory(req: LearnRequest, _auth=Depends(verify_auth)):
+    """Store a verified learning while deleting stale, contradicting, or duplicate memories."""
+    content = req.content.strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="content must not be empty.")
+    if not any([req.user_id, req.agent_id, req.run_id]):
+        raise HTTPException(status_code=400, detail="At least one identifier (user_id, agent_id, run_id) is required.")
+
+    try:
+        mem = get_memory_instance()
+        to_delete: List[str] = []
+        seen_ids: set[str] = set()
+
+        for mid in req.supersede_ids or []:
+            mid_clean = str(mid).strip()
+            if mid_clean and mid_clean not in seen_ids:
+                seen_ids.add(mid_clean)
+                to_delete.append(mid_clean)
+
+        if req.reconcile:
+            # Search across the full user_id namespace when available so new learnings
+            # supersede stale entries written by any agent.
+            scope_filters: Dict[str, Any] = {}
+            if req.user_id:
+                scope_filters["user_id"] = req.user_id
+            elif req.agent_id:
+                scope_filters["agent_id"] = req.agent_id
+            elif req.run_id:
+                scope_filters["run_id"] = req.run_id
+
+            raw_hits = mem.search(query=content[:2000], filters=scope_filters, top_k=req.reconcile_top_k)
+            candidates = [
+                h
+                for h in _extract_results(raw_hits)
+                if h.get("id") and float(h.get("score") or 0.0) >= req.reconcile_threshold
+            ]
+            for mid in select_superseded_ids(mem.llm, content, candidates):
+                if mid not in seen_ids:
+                    seen_ids.add(mid)
+                    to_delete.append(mid)
+
+        superseded_ids: List[str] = []
+        for mid in to_delete:
+            try:
+                mem.delete(memory_id=mid)
+                superseded_ids.append(mid)
+            except (ValueError, Mem0ValidationError):
+                logging.info("Skipping supersede delete for missing memory_id=%s", mid)
+
+        metadata = dict(req.metadata or {})
+        metadata["learned_at"] = datetime.now(timezone.utc).isoformat()
+        if superseded_ids:
+            metadata["superseded_ids"] = superseded_ids
+
+        add_params: Dict[str, Any] = {
+            "messages": [{"role": "user", "content": content}],
+            "infer": False,
+            "metadata": metadata,
+        }
+        if req.user_id:
+            add_params["user_id"] = req.user_id
+        if req.agent_id:
+            add_params["agent_id"] = req.agent_id
+        if req.run_id:
+            add_params["run_id"] = req.run_id
+        if req.expiration_date is not None:
+            add_params["expiration_date"] = req.expiration_date
+
+        learned = mem.add(**add_params)
+        return JSONResponse(
+            content={
+                "learned": learned,
+                "superseded_ids": superseded_ids,
+                "superseded_count": len(superseded_ids),
+            }
+        )
+    except (ValueError, Mem0ValidationError) as e:
+        raise _client_error(e)
+    except HTTPException:
+        raise
+    except Exception:
+        raise upstream_error()
+
+
+@app.post("/unlearn", summary="Unlearn (forget) stale, wrong, or hallucinated memories")
+def unlearn_memory(req: UnlearnRequest, _auth=Depends(verify_auth)):
+    """Delete memories by explicit IDs and/or semantic match against a false/stale claim."""
+    query = (req.query or "").strip()
+    explicit_ids = [str(mid).strip() for mid in (req.memory_ids or []) if str(mid).strip()]
+    if not query and not explicit_ids:
+        raise HTTPException(status_code=400, detail="Provide at least one of query or memory_ids.")
+    if query and not any([req.user_id, req.agent_id, req.run_id]):
+        raise HTTPException(
+            status_code=400,
+            detail="At least one identifier (user_id, agent_id, run_id) is required when unlearning by query.",
+        )
+
+    try:
+        mem = get_memory_instance()
+        target_ids: List[str] = []
+        seen_ids: set[str] = set()
+        matches: List[Dict[str, Any]] = []
+
+        for mid in explicit_ids:
+            if mid not in seen_ids:
+                seen_ids.add(mid)
+                target_ids.append(mid)
+
+        if query:
+            scope_filters = {
+                k: v for k, v in {"user_id": req.user_id, "agent_id": req.agent_id, "run_id": req.run_id}.items() if v
+            }
+            raw_hits = mem.search(query=query[:2000], filters=scope_filters, top_k=req.top_k)
+            candidates = [
+                h
+                for h in _extract_results(raw_hits)
+                if h.get("id") and float(h.get("score") or 0.0) >= req.threshold
+            ]
+            selected_ids = (
+                select_unlearn_ids(mem.llm, query, candidates)
+                if req.llm_filter and candidates
+                else [str(c["id"]) for c in candidates]
+            )
+            selected_set = set(selected_ids)
+            for item in candidates:
+                mid = str(item["id"])
+                if mid in selected_set:
+                    matches.append(
+                        {
+                            "id": mid,
+                            "memory": item.get("memory"),
+                            "score": item.get("score"),
+                            "updated_at": item.get("updated_at") or item.get("created_at"),
+                        }
+                    )
+                    if mid not in seen_ids:
+                        seen_ids.add(mid)
+                        target_ids.append(mid)
+
+        if req.dry_run:
+            return JSONResponse(
+                content={
+                    "unlearned_ids": [],
+                    "unlearned_count": 0,
+                    "candidate_ids": target_ids,
+                    "matches": matches,
+                    "dry_run": True,
+                }
+            )
+
+        deleted_ids: List[str] = []
+        for mid in target_ids:
+            try:
+                mem.delete(memory_id=mid)
+                deleted_ids.append(mid)
+            except (ValueError, Mem0ValidationError):
+                logging.info("Skipping unlearn delete for missing memory_id=%s", mid)
+
+        if deleted_ids:
+            logging.info(
+                "Unlearned %d memory(ies) (reason=%r): %s",
+                len(deleted_ids),
+                req.reason,
+                ", ".join(deleted_ids),
+            )
+
+        return JSONResponse(
+            content={
+                "unlearned_ids": deleted_ids,
+                "unlearned_count": len(deleted_ids),
+                "matches": matches,
+                "dry_run": False,
+            }
+        )
+    except (ValueError, Mem0ValidationError) as e:
+        raise _client_error(e)
     except HTTPException:
         raise
     except Exception:

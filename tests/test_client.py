@@ -135,3 +135,40 @@ def test_settings_reject_missing_key_and_insecure_public_url(monkeypatch):
 
     with pytest.raises(ValueError, match="https"):
         Settings("http://server.example", "key", "laptop-owner", "codex")
+
+
+@pytest.mark.asyncio
+async def test_learn_and_unlearn_call_dedicated_routes():
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"ok": True})
+
+    settings = Settings("https://mem0.example", "key", "laptop-owner", "antigravity")
+    client = Mem0RestClient(settings, transport=httpx.MockTransport(handler))
+    try:
+        await client.learn("mini PC is 192.168.0.10", supersede_ids=["old-1"])
+        await client.unlearn(query="mini PC is 192.168.1.20", reason="wrong IP", dry_run=True)
+    finally:
+        await client.aclose()
+
+    assert requests[0].method == "POST"
+    assert requests[0].url.path == "/learn"
+    assert request_json(requests[0]) == {
+        "content": "mini PC is 192.168.0.10",
+        "user_id": "laptop-owner",
+        "agent_id": "antigravity",
+        "reconcile": True,
+        "supersede_ids": ["old-1"],
+    }
+
+    assert requests[1].method == "POST"
+    assert requests[1].url.path == "/unlearn"
+    assert request_json(requests[1]) == {
+        "user_id": "laptop-owner",
+        "query": "mini PC is 192.168.1.20",
+        "reason": "wrong IP",
+        "llm_filter": True,
+        "dry_run": True,
+    }

@@ -24,6 +24,8 @@ async def test_server_registers_memory_tools():
 
     assert {tool.name for tool in tools} == {
         "memory_add",
+        "memory_learn",
+        "memory_unlearn",
         "memory_search",
         "memory_list",
         "memory_get",

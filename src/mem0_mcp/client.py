@@ -186,6 +186,8 @@ class Mem0RestClient:
         threshold: float | None = None,
         explain: bool | None = None,
         show_expired: bool | None = None,
+        recency_weight: float | None = None,
+        recency_half_life_days: float | None = None,
     ) -> Any:
         filters: dict[str, str] = {"user_id": self._user_id(user_id)}
         if agent_id is not None:
@@ -199,9 +201,73 @@ class Mem0RestClient:
             "threshold": threshold,
             "explain": explain,
             "show_expired": show_expired,
+            "recency_weight": recency_weight,
+            "recency_half_life_days": recency_half_life_days,
         }
         payload.update({key: value for key, value in optional.items() if value is not None})
         return await self._request("POST", "/search", json=payload)
+
+    async def learn(
+        self,
+        content: str,
+        *,
+        user_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        run_id: str | None = None,
+        expiration_date: str | None = None,
+        supersede_ids: list[str] | None = None,
+        reconcile: bool = True,
+        reconcile_threshold: float | None = None,
+    ) -> Any:
+        payload: dict[str, Any] = {
+            "content": self._required(content, "content"),
+            "user_id": self._user_id(user_id),
+            "agent_id": self.settings.agent_id,
+            "reconcile": reconcile,
+        }
+        optional = {
+            "metadata": metadata,
+            "run_id": run_id,
+            "expiration_date": expiration_date,
+            "supersede_ids": supersede_ids,
+            "reconcile_threshold": reconcile_threshold,
+        }
+        payload.update({key: value for key, value in optional.items() if value is not None})
+        return await self._request("POST", "/learn", json=payload)
+
+    async def unlearn(
+        self,
+        *,
+        query: str | None = None,
+        memory_ids: list[str] | None = None,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+        reason: str | None = None,
+        threshold: float | None = None,
+        top_k: int | None = None,
+        llm_filter: bool = True,
+        dry_run: bool = False,
+    ) -> Any:
+        cleaned_query = (query or "").strip() or None
+        cleaned_ids = [mid.strip() for mid in (memory_ids or []) if str(mid).strip()] or None
+        if not cleaned_query and not cleaned_ids:
+            raise ValueError("Provide at least one of query or memory_ids")
+
+        payload: dict[str, Any] = {
+            "user_id": self._user_id(user_id),
+            "llm_filter": llm_filter,
+            "dry_run": dry_run,
+        }
+        optional = {
+            "query": cleaned_query,
+            "memory_ids": cleaned_ids,
+            "agent_id": self._required(agent_id, "agent_id") if agent_id is not None else None,
+            "reason": reason,
+            "threshold": threshold,
+            "top_k": top_k,
+        }
+        payload.update({key: value for key, value in optional.items() if value is not None})
+        return await self._request("POST", "/unlearn", json=payload)
 
     async def list_memories(
         self,
